@@ -1,0 +1,51 @@
+# Python
+__pycache__/
+*.py[cod]
+*.so
+*.egg-info/
+.eggs/
+.env
+.env.*
+.Python
+venv/
+venv.bak/
+.env/
+.envrc
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Virtualenv
+venv/
+ENV/
+env/
+
+# IDE
+.vscode/
+.idea/
+
+# Data and models
+models/
+data/
+cache/
+outputs/
+storage/
+checkpoints/
+*.h5
+*.pt
+*.safetensors
+*.ckpt
+
+# Logs
+*.log
+
+# Docker
+docker-compose.override.yml
+
+# Large binary indexes
+*.index
+*.faiss
+
+# Other
+*.sqlite

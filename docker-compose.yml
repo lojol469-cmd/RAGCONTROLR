@@ -1,0 +1,17 @@
+version: "3.8"
+services:
+  backend:
+    build: .
+    image: visual_rag_backend:latest
+    ports:
+      - "8899:8899"
+    environment:
+      - MODEL_DIR=/app/models
+      - VISUAL_RAG_BASE=/app
+      - DATA_DIR=/app/data
+      - CACHE_DIR=/app/cache
+    volumes:
+      - /home/belikan/models:/app/models:rw
+      - ./data:/app/data:rw
+      - ./cache:/app/cache:rw
+    restart: unless-stopped

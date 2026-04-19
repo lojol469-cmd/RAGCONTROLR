@@ -1,0 +1,10 @@
+fastapi
+uvicorn[standard]
+Pillow
+numpy
+opencv-python-headless
+faiss-cpu
+torch
+open-clip-torch
+controlnet-aux
+python-multipart
