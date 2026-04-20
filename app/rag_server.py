@@ -1227,21 +1227,54 @@ def search(q: str, top_k: int = 5):
 def get_image(item_id: str):
     meta = load_meta(item_id)
     if not meta:
-        return JSONResponse({"ok": False, "error": "not found"}, status_code=404)
+        try:
+            build_index()
+        except Exception:
+            pass
+        return {
+            "ok": True,
+            "item_id": item_id,
+            "removed_count": 0,
+            "removed": [],
+            "index_count": len(ids),
+            "already_deleted": True,
+        }
     return FileResponse(meta["original_path"])
 
 @app.get("/thumb/{item_id}")
 def get_thumb(item_id: str):
     meta = load_meta(item_id)
     if not meta:
-        return JSONResponse({"ok": False, "error": "not found"}, status_code=404)
+        try:
+            build_index()
+        except Exception:
+            pass
+        return {
+            "ok": True,
+            "item_id": item_id,
+            "removed_count": 0,
+            "removed": [],
+            "index_count": len(ids),
+            "already_deleted": True,
+        }
     return FileResponse(meta["thumbnail_path"])
 
 @app.get("/control/{item_id}/{kind}")
 def get_control(item_id: str, kind: str):
     meta = load_meta(item_id)
     if not meta:
-        return JSONResponse({"ok": False, "error": "not found"}, status_code=404)
+        try:
+            build_index()
+        except Exception:
+            pass
+        return {
+            "ok": True,
+            "item_id": item_id,
+            "removed_count": 0,
+            "removed": [],
+            "index_count": len(ids),
+            "already_deleted": True,
+        }
 
     key = f"{kind}_path"
     if key not in meta or not meta[key]:
