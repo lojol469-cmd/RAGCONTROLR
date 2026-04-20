@@ -1516,9 +1516,21 @@ def delete_item(item_id: str):
 
     meta = load_meta(item_id)
     if not meta:
-        return JSONResponse({"ok": False, "error": "not found"}, status_code=404)
+        try:
+            build_index()
+        except Exception:
+            pass
+        return {
+            "ok": True,
+            "item_id": item_id,
+            "removed_count": 0,
+            "removed": [],
+            "index_count": len(ids),
+            "already_deleted": True,
+        }
 
     removed = []
+    errors = []
 
     for key in [
         "original_path",
@@ -1529,36 +1541,36 @@ def delete_item(item_id: str):
         "lineart_path",
     ]:
         path_str = meta.get(key)
-        if path_str and Path(path_str).exists():
-            Path(path_str).unlink()
-            removed.append(path_str)
+        if not path_str:
+            continue
+        try:
+            path = Path(path_str)
+            if path.exists():
+                path.unlink()
+                removed.append(path_str)
+        except Exception as e:
+            errors.append({"path": path_str, "error": str(e)})
 
     meta_path = META_DIR / f"{item_id}.json"
-    if meta_path.exists():
-        meta_path.unlink()
-        removed.append(str(meta_path))
+    try:
+        if meta_path.exists():
+            meta_path.unlink()
+            removed.append(str(meta_path))
+    except Exception as e:
+        errors.append({"path": str(meta_path), "error": str(e)})
 
     try:
         build_index()
     except Exception as e:
-        return JSONResponse(
-            {
-                "ok": False,
-                "error": "delete succeeded but index rebuild failed",
-                "item_id": item_id,
-                "removed_count": len(removed),
-                "removed": removed,
-                "detail": str(e),
-            },
-            status_code=500
-        )
+        errors.append({"index_rebuild": str(e)})
 
     return {
-        "ok": True,
+        "ok": len(errors) == 0,
         "item_id": item_id,
         "removed_count": len(removed),
         "removed": removed,
         "index_count": len(ids),
+        "errors": errors,
     }
 
 

@@ -37,7 +37,13 @@ class ApiClient:
         return self._get("/items", params=params, timeout=120)
 
     def item(self, item_id):
-        return self._get(f"/items/{item_id}", timeout=120)
+        try:
+            return self._get(f"/items/{item_id}", timeout=120)
+        except requests.HTTPError as e:
+            resp = getattr(e, "response", None)
+            if resp is not None and resp.status_code == 404:
+                return None
+            raise
 
     def random_item(self):
         return self._get("/items/random", timeout=120)

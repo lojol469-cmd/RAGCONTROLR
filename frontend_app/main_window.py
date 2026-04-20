@@ -1123,6 +1123,19 @@ class MainWindow(QMainWindow):
         self.start_worker(self.api.item, self.on_item_loaded, item_id)
 
     def on_item_loaded(self, payload):
+        if payload is None:
+            self.current_item = None
+            self.detail_title.setText("No item selected")
+            self.detail_image.setPixmap(QPixmap())
+            self.detail_image.setText("No image")
+            self.detail_text.clear()
+            self.preview_original.set_path("")
+            self.preview_canny.set_path("")
+            self.preview_pose.set_path("")
+            self.preview_depth.set_path("")
+            self.preview_lineart.set_path("")
+            return
+
         data, url = payload
         self.log(f"GET {url}")
         self.current_item = data
@@ -1309,7 +1322,12 @@ class MainWindow(QMainWindow):
         data, url = payload
         self.log(f"DELETE {url}")
         self.log(json.dumps(data, indent=2, ensure_ascii=False))
-        QMessageBox.information(self, "Delete Item", "Deletion finished")
+
+        msg = "Deletion finished"
+        if isinstance(data, dict) and data.get("already_deleted"):
+            msg = "Item already deleted"
+        QMessageBox.information(self, "Delete Item", msg)
+
         self.current_item = None
         self.detail_title.setText("No item selected")
         self.detail_image.setPixmap(QPixmap())
@@ -1321,6 +1339,7 @@ class MainWindow(QMainWindow):
         self.preview_depth.set_path("")
         self.preview_lineart.set_path("")
         self.refresh_items()
+
 
     def export_current_item(self, fmt):
         if not self.current_item or not self.current_item.get("id"):
