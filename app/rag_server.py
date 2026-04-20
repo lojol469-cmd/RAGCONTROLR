@@ -1,17 +1,25 @@
+import threading
+from typing import Optional, List
+from datetime import datetime
 import io
+import gc
 import json
 import tempfile
 import zipfile
 import os
 import uuid
 from pathlib import Path
+from threading import Lock
 
 import cv2
 import faiss
 import numpy as np
 import torch
 from PIL import Image
-from fastapi import FastAPI, UploadFile, File, Form, BackgroundTasks
+from diffusers import StableDiffusionPipeline
+from transformers import AutoProcessor, BitsAndBytesConfig
+from fastapi import FastAPI, UploadFile, File, Form, BackgroundTasks, HTTPException
+from pydantic import BaseModel, Field
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 import uvicorn
@@ -39,7 +47,317 @@ for d in [ORIGINALS, THUMBS, CANNY_DIR, POSE_DIR, DEPTH_DIR, LINEART_DIR, META_D
 INDEX_PATH = INDEX_DIR / "faiss.index"
 IDS_PATH = INDEX_DIR / "ids.json"
 
+
 app = FastAPI(title="Visual RAG API", version="0.5")
+
+GENERATED_DIR = Path("/home/belikan/visual_rag/outputs/generated")
+GENERATED_DIR.mkdir(parents=True, exist_ok=True)
+
+SD_MODEL_PATH = "/home/belikan/models/models--SG161222--Realistic_Vision_V5.1_noVAE"
+_SD_PIPE = None
+_SD_PIPE_LOCK = Lock()
+
+
+QWEN_VL_MODEL_PATH = "/home/belikan/models/models--Qwen--Qwen3-VL-2B-Instruct/snapshots/89644892e4d85e24eaac8bacfd4f463576704203"
+_QWEN_VL_MODEL = None
+_QWEN_VL_PROCESSOR = None
+_QWEN_VL_MODEL_CLASS = None
+_QWEN_VL_LOCK = Lock()
+
+
+
+class GenerateRequest(BaseModel):
+    prompt: str = Field(..., min_length=1)
+    negative_prompt: str = ""
+    width: int = 512
+    height: int = 768
+    steps: int = 28
+    guidance_scale: float = 7.5
+    seed: int = 1234
+
+
+class GenerateResponse(BaseModel):
+    ok: bool
+    filename: str
+    path: str
+    url: str
+    seed: int
+    width: int
+    height: int
+    steps: int
+    guidance_scale: float
+    prompt: str
+    negative_prompt: str
+
+class GenerateAndPrepareRequest(BaseModel):
+    prompt: str = Field(..., min_length=1)
+    negative_prompt: str = ""
+    width: int = 512
+    height: int = 768
+    steps: int = 28
+    guidance_scale: float = 7.5
+    seed: int = 1234
+    title: str = ""
+    tags: str = "generated,animation"
+    auto_generate_controls: bool = True
+
+
+
+
+class GenerateFromItemRequest(BaseModel):
+    item_id: str
+    prompt: str = ""
+    negative_prompt: str = ""
+    width: int = 512
+    height: int = 768
+    steps: int = 28
+    guidance_scale: float = 7.5
+    seed: int = 1234
+    use_rag_context: bool = True
+
+
+
+class GenerationAssistRequest(BaseModel):
+    item_id: str
+    user_prompt: str = ""
+
+
+class GenerationAssistResponse(BaseModel):
+    ok: bool
+    item_id: str
+    available_controls: List[str]
+    recommended_control: Optional[str] = None
+    negative_prompt: str = ""
+    reason: str = ""
+    source: str = "rules"
+
+
+class GeneratedListItem(BaseModel):
+    filename: str
+    image_url: str
+    meta_url: str
+    created_at: Optional[str] = None
+    seed: Optional[int] = None
+    width: Optional[int] = None
+    height: Optional[int] = None
+    steps: Optional[int] = None
+    guidance_scale: Optional[float] = None
+    item_id: Optional[str] = None
+    prompt: Optional[str] = None
+
+
+def _clean_prompt_part(value):
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, list):
+        parts = []
+        for x in value:
+            sx = str(x).strip()
+            if sx:
+                parts.append(sx)
+        return ", ".join(parts)
+    if isinstance(value, dict):
+        parts = []
+        for k, v in value.items():
+            sv = str(v).strip()
+            if sv:
+                parts.append(f"{k}: {sv}")
+        return ", ".join(parts)
+    return str(value).strip()
+
+
+def build_prompt_from_meta(meta: dict, user_prompt: str = "", use_rag_context: bool = True) -> str:
+    parts = []
+
+    if user_prompt and user_prompt.strip():
+        parts.append(user_prompt.strip())
+
+    if use_rag_context:
+        candidate_fields = [
+            "title",
+            "name",
+            "description",
+            "caption",
+            "prompt",
+            "category",
+            "categories",
+            "tags",
+            "keywords",
+            "style",
+            "styles",
+            "subject",
+            "subjects",
+        ]
+        for key in candidate_fields:
+            if key in meta:
+                val = _clean_prompt_part(meta.get(key))
+                if val:
+                    parts.append(val)
+
+    # dédoublonnage simple en conservant l'ordre
+    seen = set()
+    final_parts = []
+    for part in parts:
+        norm = part.lower().strip()
+        if norm and norm not in seen:
+            seen.add(norm)
+            final_parts.append(part)
+
+    return ", ".join(final_parts).strip(", ")
+
+
+def save_generated_meta(filename: str, payload: dict):
+    meta_path = GENERATED_DIR / f"{Path(filename).stem}.json"
+    meta_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False))
+
+
+def load_generated_meta(filename: str):
+    meta_path = GENERATED_DIR / f"{Path(filename).stem}.json"
+    if not meta_path.exists():
+        return None
+    return json.loads(meta_path.read_text())
+
+
+def run_generation_from_item(
+    item_id: str,
+    prompt: str = "",
+    negative_prompt: str = "",
+    width: int = 512,
+    height: int = 768,
+    steps: int = 28,
+    guidance_scale: float = 7.5,
+    seed: int = 1234,
+    use_rag_context: bool = True,
+):
+    meta = load_meta(item_id)
+    if not meta:
+        raise HTTPException(status_code=404, detail=f"item not found: {item_id}")
+
+    final_prompt = build_prompt_from_meta(meta, user_prompt=prompt, use_rag_context=use_rag_context)
+    result = run_generation(
+        prompt=final_prompt or prompt,
+        negative_prompt=negative_prompt,
+        width=width,
+        height=height,
+        steps=steps,
+        guidance_scale=guidance_scale,
+        seed=seed,
+    )
+
+    gen_meta = {
+        "type": "generated_image",
+        "source": "generate-from-item",
+        "item_id": item_id,
+        "created_at": datetime.now().isoformat(),
+        "filename": result["filename"],
+        "path": result["path"],
+        "url": result["url"],
+        "seed": seed,
+        "width": width,
+        "height": height,
+        "steps": steps,
+        "guidance_scale": guidance_scale,
+        "prompt_user": prompt,
+        "prompt_final": result["prompt"],
+        "negative_prompt": negative_prompt,
+        "use_rag_context": use_rag_context,
+        "item_meta_excerpt": {
+            "id": meta.get("id"),
+            "tags": meta.get("tags"),
+            "category": meta.get("category"),
+            "categories": meta.get("categories"),
+            "title": meta.get("title"),
+            "name": meta.get("name"),
+            "description": meta.get("description"),
+            "has_canny": meta.get("has_canny"),
+            "has_pose": meta.get("has_pose"),
+            "has_depth": meta.get("has_depth"),
+            "has_lineart": meta.get("has_lineart"),
+        }
+    }
+    save_generated_meta(result["filename"], gen_meta)
+    result["item_id"] = item_id
+    result["prompt_user"] = prompt
+    result["prompt_final"] = result["prompt"]
+    result["use_rag_context"] = use_rag_context
+    return result
+
+
+def get_sd_pipe():
+    global _SD_PIPE
+    if _SD_PIPE is None:
+        with _SD_PIPE_LOCK:
+            if _SD_PIPE is None:
+                if not torch.cuda.is_available():
+                    raise RuntimeError("CUDA GPU is required for generation")
+
+                pipe = StableDiffusionPipeline.from_pretrained(
+                    SD_MODEL_PATH,
+                    torch_dtype=torch.float16,
+                    safety_checker=None,
+                    local_files_only=True,
+                )
+                pipe = pipe.to("cuda")
+
+                try:
+                    pipe.enable_attention_slicing()
+                except Exception:
+                    pass
+
+                try:
+                    pipe.vae.enable_slicing()
+                except Exception:
+                    pass
+
+                _SD_PIPE = pipe
+    return _SD_PIPE
+
+
+def run_generation(
+    prompt: str,
+    negative_prompt: str = "",
+    width: int = 512,
+    height: int = 768,
+    steps: int = 28,
+    guidance_scale: float = 7.5,
+    seed: int = 1234,
+):
+    pipe = get_sd_pipe()
+
+    generator = torch.Generator(device="cuda").manual_seed(seed)
+
+    result = pipe(
+        prompt=prompt,
+        negative_prompt=negative_prompt,
+        width=width,
+        height=height,
+        num_inference_steps=steps,
+        guidance_scale=guidance_scale,
+        generator=generator,
+    )
+
+    image = result.images[0]
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    filename = f"gen_{ts}_seed{seed}.png"
+    out_path = GENERATED_DIR / filename
+    image.save(out_path)
+
+    return {
+        "ok": True,
+        "filename": filename,
+        "path": str(out_path),
+        "url": f"/generated/{filename}",
+        "seed": seed,
+        "width": width,
+        "height": height,
+        "steps": steps,
+        "guidance_scale": guidance_scale,
+        "prompt": prompt,
+        "negative_prompt": negative_prompt,
+    }
+
 
 app.add_middleware(
     CORSMiddleware,
@@ -310,6 +628,111 @@ def make_depth(src_path: Path, out_path: Path):
 def meta_path(item_id: str) -> Path:
     return META_DIR / f"{item_id}.json"
 
+
+def _available_controls_from_meta(meta: dict) -> List[str]:
+    available = []
+
+    def _valid_path(key: str) -> bool:
+        v = meta.get(key)
+        return bool(v) and Path(v).exists()
+
+    if (meta.get("has_canny") or _valid_path("canny_path")) and "canny" not in available:
+        available.append("canny")
+    if (meta.get("has_pose") or _valid_path("pose_path")) and "pose" not in available:
+        available.append("pose")
+    if (meta.get("has_depth") or _valid_path("depth_path")) and "depth" not in available:
+        available.append("depth")
+    if (meta.get("has_lineart") or _valid_path("lineart_path")) and "lineart" not in available:
+        available.append("lineart")
+
+    controls = meta.get("controls")
+    if isinstance(controls, dict):
+        for name in ("canny", "pose", "depth", "lineart"):
+            if controls.get(name) and name not in available:
+                available.append(name)
+
+    return available
+
+
+def _rules_based_negative_prompt(meta: dict) -> str:
+    text_parts = []
+    for key in ["title", "name", "description", "category"]:
+        v = meta.get(key)
+        if v:
+            text_parts.append(str(v).lower())
+    for key in ["tags", "categories", "keywords", "styles", "subjects"]:
+        v = meta.get(key)
+        if isinstance(v, list):
+            text_parts.extend([str(x).lower() for x in v if x])
+        elif v:
+            text_parts.append(str(v).lower())
+
+    blob = " | ".join(text_parts)
+    base = ["blurry", "low quality", "low resolution", "watermark", "text", "cropped", "jpeg artifacts"]
+
+    if any(x in blob for x in ["portrait", "person", "woman", "man", "face", "human", "model"]):
+        base += ["bad anatomy", "deformed hands", "extra fingers", "malformed limbs", "asymmetrical eyes", "distorted face"]
+
+    if any(x in blob for x in ["fashion", "clothing", "dress", "garment", "outfit"]):
+        base += ["bad fabric texture", "deformed garment", "unrealistic folds", "duplicate clothing elements"]
+
+    if any(x in blob for x in ["product", "object", "furniture", "car", "device"]):
+        base += ["distorted geometry", "warped edges", "duplicated parts", "unrealistic reflections"]
+
+    if any(x in blob for x in ["illustration", "drawing", "sketch", "anime", "lineart"]):
+        base += ["messy lines", "broken outlines", "noisy sketch", "uneven stroke"]
+
+    seen = set()
+    out = []
+    for x in base:
+        k = x.strip().lower()
+        if k and k not in seen:
+            seen.add(k)
+            out.append(x)
+    return ", ".join(out)
+
+
+def _rules_based_recommended_control(meta: dict, available_controls: List[str]) -> Optional[str]:
+    if not available_controls:
+        return None
+
+    text_parts = []
+    for key in ["title", "name", "description", "category"]:
+        v = meta.get(key)
+        if v:
+            text_parts.append(str(v).lower())
+    for key in ["tags", "categories", "keywords", "styles", "subjects"]:
+        v = meta.get(key)
+        if isinstance(v, list):
+            text_parts.extend([str(x).lower() for x in v if x])
+        elif v:
+            text_parts.append(str(v).lower())
+
+    blob = " | ".join(text_parts)
+
+    if any(x in blob for x in ["portrait", "person", "woman", "man", "human", "body", "pose"]) and "pose" in available_controls:
+        return "pose"
+    if any(x in blob for x in ["room", "interior", "landscape", "scene", "architecture", "depth"]) and "depth" in available_controls:
+        return "depth"
+    if any(x in blob for x in ["illustration", "drawing", "sketch", "anime", "lineart"]) and "lineart" in available_controls:
+        return "lineart"
+    if "canny" in available_controls:
+        return "canny"
+    return available_controls[0]
+
+
+def _rules_based_reason(meta: dict, recommended_control: Optional[str]) -> str:
+    if not recommended_control:
+        return "No control available for this item."
+    reasons = {
+        "pose": "Pose is recommended for human subjects to preserve body structure.",
+        "depth": "Depth is recommended for scenes and spatial composition.",
+        "lineart": "Lineart is recommended for drawings, sketches, and strong outlines.",
+        "canny": "Canny is recommended for edges and general structural guidance.",
+    }
+    return reasons.get(recommended_control, "Control chosen from available item controls.")
+
+
 def load_meta(item_id: str):
     p = meta_path(item_id)
     if not p.exists():
@@ -318,6 +741,57 @@ def load_meta(item_id: str):
 
 def save_meta(item_id: str, meta: dict):
     meta_path(item_id).write_text(json.dumps(meta, indent=2))
+
+
+def register_pil_image_in_rag(
+    pil_img: Image.Image,
+    original_filename: str,
+    title: str = "",
+    tags: str = "",
+    extra_meta: Optional[dict] = None,
+):
+    global index, ids
+
+    item_id = str(uuid.uuid4())
+    ext = Path(original_filename).suffix.lower() or ".png"
+
+    orig_path = ORIGINALS / f"{item_id}{ext}"
+    thumb_path = THUMBS / f"{item_id}.jpg"
+    canny_path = CANNY_DIR / f"{item_id}.png"
+
+    pil_img = pil_img.convert("RGB")
+    pil_img.save(orig_path)
+
+    save_thumbnail(pil_img, thumb_path)
+    make_canny(orig_path, canny_path)
+
+    emb = embed_image(pil_img)
+    index.add(emb)
+    ids.append(item_id)
+    save_index(index, ids)
+
+    meta = {
+        "id": item_id,
+        "title": title,
+        "tags": [t.strip() for t in (tags or "").split(",") if t.strip()],
+        "filename": original_filename,
+        "original_path": str(orig_path),
+        "thumbnail_path": str(thumb_path),
+        "canny_path": str(canny_path),
+        "pose_path": None,
+        "depth_path": None,
+        "lineart_path": None,
+        "pose_method": None,
+        "depth_method": None,
+        "lineart_method": None,
+    }
+
+    if extra_meta and isinstance(extra_meta, dict):
+        meta.update(extra_meta)
+
+    save_meta(item_id, meta)
+    return meta
+
 
 @app.get("/")
 def root():
@@ -389,7 +863,18 @@ async def upload_image(
 def generate_controls(item_id: str):
     meta = load_meta(item_id)
     if not meta:
-        return JSONResponse({"ok": False, "error": "not found"}, status_code=404)
+        try:
+            build_index()
+        except Exception:
+            pass
+        return {
+            "ok": True,
+            "item_id": item_id,
+            "removed_count": 0,
+            "removed": [],
+            "index_count": len(ids),
+            "already_deleted": True,
+        }
 
     orig_path = Path(meta["original_path"])
     canny_path = CANNY_DIR / f"{item_id}.png"
@@ -1020,7 +1505,20 @@ def delete_item(item_id: str):
         meta_path.unlink()
         removed.append(str(meta_path))
 
-    build_index()
+    try:
+        build_index()
+    except Exception as e:
+        return JSONResponse(
+            {
+                "ok": False,
+                "error": "delete succeeded but index rebuild failed",
+                "item_id": item_id,
+                "removed_count": len(removed),
+                "removed": removed,
+                "detail": str(e),
+            },
+            status_code=500
+        )
 
     return {
         "ok": True,
@@ -1029,6 +1527,181 @@ def delete_item(item_id: str):
         "removed": removed,
         "index_count": len(ids),
     }
+
+
+@app.post("/generate", response_model=GenerateResponse)
+def generate_image_endpoint(payload: GenerateRequest):
+    try:
+        if payload.width % 8 != 0 or payload.height % 8 != 0:
+            raise HTTPException(status_code=400, detail="width and height must be multiples of 8")
+        if payload.width < 256 or payload.height < 256:
+            raise HTTPException(status_code=400, detail="width and height must be >= 256")
+        if payload.steps < 1 or payload.steps > 100:
+            raise HTTPException(status_code=400, detail="steps must be between 1 and 100")
+        if payload.guidance_scale < 1.0 or payload.guidance_scale > 20.0:
+            raise HTTPException(status_code=400, detail="guidance_scale must be between 1.0 and 20.0")
+
+        return run_generation(
+            prompt=payload.prompt,
+            negative_prompt=payload.negative_prompt,
+            width=payload.width,
+            height=payload.height,
+            steps=payload.steps,
+            guidance_scale=payload.guidance_scale,
+            seed=payload.seed,
+        )
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+
+@app.post("/generate-and-prepare")
+def generate_and_prepare_endpoint(payload: GenerateAndPrepareRequest):
+    try:
+        if payload.width % 8 != 0 or payload.height % 8 != 0:
+            raise HTTPException(status_code=400, detail="width and height must be multiples of 8")
+        if payload.width < 256 or payload.height < 256:
+            raise HTTPException(status_code=400, detail="width and height must be >= 256")
+        if payload.steps < 1 or payload.steps > 100:
+            raise HTTPException(status_code=400, detail="steps must be between 1 and 100")
+        if payload.guidance_scale < 1.0 or payload.guidance_scale > 20.0:
+            raise HTTPException(status_code=400, detail="guidance_scale must be between 1.0 and 20.0")
+
+        result = run_generation(
+            prompt=payload.prompt,
+            negative_prompt=payload.negative_prompt,
+            width=payload.width,
+            height=payload.height,
+            steps=payload.steps,
+            guidance_scale=payload.guidance_scale,
+            seed=payload.seed,
+        )
+
+        generated_path = Path(result["path"])
+        if not generated_path.exists():
+            raise HTTPException(status_code=500, detail=f"generated file not found: {generated_path}")
+
+        pil_img = Image.open(generated_path).convert("RGB")
+
+        extra_meta = {
+            "source": "generated",
+            "generated_filename": result["filename"],
+            "generation": {
+                "prompt": result["prompt"],
+                "negative_prompt": result["negative_prompt"],
+                "seed": result["seed"],
+                "width": result["width"],
+                "height": result["height"],
+                "steps": result["steps"],
+                "guidance_scale": result["guidance_scale"],
+                "created_at": datetime.now().isoformat(),
+            },
+        }
+
+        title = (payload.title or "").strip() or payload.prompt[:80]
+
+        item_meta = register_pil_image_in_rag(
+            pil_img=pil_img,
+            original_filename=result["filename"],
+            title=title,
+            tags=payload.tags,
+            extra_meta=extra_meta,
+        )
+
+        item_id = item_meta["id"]
+        controls_result = None
+
+        if payload.auto_generate_controls:
+            controls_result = generate_controls(item_id)
+
+        return {
+            "ok": True,
+            "generated": result,
+            "item_id": item_id,
+            "item": load_meta(item_id),
+            "controls": controls_result,
+        }
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/generated/{filename}")
+def get_generated_image(filename: str):
+    path = GENERATED_DIR / filename
+    if not path.exists():
+        raise HTTPException(status_code=404, detail="Generated image not found")
+    return FileResponse(path)
+
+
+
+
+@app.post("/generate-from-item")
+def generate_from_item_endpoint(payload: GenerateFromItemRequest):
+    try:
+        if payload.width % 8 != 0 or payload.height % 8 != 0:
+            raise HTTPException(status_code=400, detail="width and height must be multiples of 8")
+        if payload.width < 256 or payload.height < 256:
+            raise HTTPException(status_code=400, detail="width and height must be >= 256")
+        if payload.steps < 1 or payload.steps > 100:
+            raise HTTPException(status_code=400, detail="steps must be between 1 and 100")
+        if payload.guidance_scale < 1.0 or payload.guidance_scale > 20.0:
+            raise HTTPException(status_code=400, detail="guidance_scale must be between 1.0 and 20.0")
+
+        return run_generation_from_item(
+            item_id=payload.item_id,
+            prompt=payload.prompt,
+            negative_prompt=payload.negative_prompt,
+            width=payload.width,
+            height=payload.height,
+            steps=payload.steps,
+            guidance_scale=payload.guidance_scale,
+            seed=payload.seed,
+            use_rag_context=payload.use_rag_context,
+        )
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/generated-meta/{filename}")
+def get_generated_meta_endpoint(filename: str):
+    meta = load_generated_meta(filename)
+    if not meta:
+        raise HTTPException(status_code=404, detail="Generated metadata not found")
+    return meta
+
+
+@app.get("/generated-list")
+def list_generated_images(limit: int = 100):
+    files = sorted(GENERATED_DIR.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+    out = []
+    for meta_file in files[:limit]:
+        try:
+            meta = json.loads(meta_file.read_text())
+            filename = meta.get("filename") or f"{meta_file.stem}.png"
+            out.append({
+                "filename": filename,
+                "image_url": f"/generated/{filename}",
+                "meta_url": f"/generated-meta/{filename}",
+                "created_at": meta.get("created_at"),
+                "seed": meta.get("seed"),
+                "width": meta.get("width"),
+                "height": meta.get("height"),
+                "steps": meta.get("steps"),
+                "guidance_scale": meta.get("guidance_scale"),
+                "item_id": meta.get("item_id"),
+                "prompt": meta.get("prompt_final") or meta.get("prompt_user"),
+            })
+        except Exception:
+            continue
+    return {"ok": True, "count": len(out), "items": out}
+
 
 @app.post("/rebuild-index")
 def rebuild_index():
@@ -1052,3 +1725,462 @@ def rebuild_index():
 
 if __name__ == "__main__":
     uvicorn.run("rag_server:app", host="0.0.0.0", port=8899, reload=False)
+
+# ===== ControlNet generation patch =====
+
+from PIL import Image
+
+try:
+    from diffusers import ControlNetModel, StableDiffusionControlNetPipeline
+except Exception:
+    ControlNetModel = None
+    StableDiffusionControlNetPipeline = None
+
+_CONTROLNET_PIPES = {}
+_CONTROLNET_LOCK = threading.Lock()
+
+# Ajuste ici si tu as déjà des modèles localement
+CONTROLNET_MODEL_IDS = {
+    "pose": "/home/belikan/models/models--lllyasviel--sd-controlnet-openpose/snapshots/df796456519d1ac5dbe674caa0653fcc9673bca8",
+    "canny": "/home/belikan/models/models--lllyasviel--sd-controlnet-canny/snapshots/7f2f69197050967007f6bbd23ab5e52f0384162a",
+    "depth": "/home/belikan/models/models--lllyasviel--sd-controlnet-depth/snapshots/35e42a3ea49845b3c76f202f145f257b9fb1b7d4",
+    "lineart": "/home/belikan/models/models--lllyasviel--control_v11p_sd15_lineart/snapshots/8a158f547e031c5b8fbca19ead09a74767ff4db0",
+}
+
+_controlnet_pipes = {}
+
+
+
+try:
+    GenerateFromControlRequest
+except NameError:
+    class GenerateFromControlRequest(BaseModel):
+        item_id: str
+        control_type: str
+        prompt: str = ""
+        negative_prompt: str = ""
+        width: int = 512
+        height: int = 768
+        steps: int = 28
+        guidance_scale: float = 7.5
+        seed: int = 1234
+        control_strength: float = 1.0
+        use_rag_context: bool = True
+
+
+def _get_control_path_from_meta(meta: dict, control_type: str):
+    mapping = {
+        "pose": ("pose_path", "has_pose"),
+        "canny": ("canny_path", "has_canny"),
+        "depth": ("depth_path", "has_depth"),
+        "lineart": ("lineart_path", "has_lineart"),
+    }
+    if control_type not in mapping:
+        raise HTTPException(status_code=400, detail=f"unsupported control_type: {control_type}")
+
+    path_key, has_key = mapping[control_type]
+    p = meta.get(path_key)
+
+    if not p:
+        raise HTTPException(status_code=400, detail=f"missing {path_key} in metadata")
+
+    pp = Path(p)
+    if not pp.exists():
+        raise HTTPException(status_code=404, detail=f"control image not found: {pp}")
+
+    # On tolère has_key absent / null si le fichier existe réellement
+    return pp
+
+
+def _get_controlnet_pipe(control_type: str):
+    global _CONTROLNET_PIPES
+
+    if ControlNetModel is None or StableDiffusionControlNetPipeline is None:
+        raise RuntimeError("ControlNet diffusers classes are not available in this environment")
+
+    if control_type in _CONTROLNET_PIPES:
+        return _CONTROLNET_PIPES[control_type]
+
+    with _CONTROLNET_LOCK:
+        if control_type in _CONTROLNET_PIPES:
+            return _CONTROLNET_PIPES[control_type]
+
+        if not torch.cuda.is_available():
+            raise RuntimeError("CUDA GPU is required for ControlNet generation")
+
+        model_id = CONTROLNET_MODEL_IDS.get(control_type)
+        if not model_id:
+            raise RuntimeError(f"No ControlNet model configured for control_type={control_type}")
+
+        # local_files_only=False pour permettre le téléchargement si nécessaire.
+        # Si tu veux forcer local uniquement plus tard, on le changera.
+        controlnet = ControlNetModel.from_pretrained(
+            model_id,
+            torch_dtype=torch.float16,
+            local_files_only=True,
+        )
+
+        pipe = StableDiffusionControlNetPipeline.from_pretrained(
+            SD_MODEL_PATH,
+            controlnet=controlnet,
+            torch_dtype=torch.float16,
+            safety_checker=None,
+            local_files_only=True,
+        ).to("cuda")
+
+        try:
+            pipe.enable_attention_slicing()
+        except Exception:
+            pass
+
+        try:
+            pipe.vae.enable_slicing()
+        except Exception:
+            pass
+
+        _CONTROLNET_PIPES[control_type] = pipe
+        return pipe
+
+
+
+def _get_qwen_vl():
+    global _QWEN_VL_MODEL, _QWEN_VL_PROCESSOR, _QWEN_VL_MODEL_CLASS
+
+    if _QWEN_VL_MODEL is not None and _QWEN_VL_PROCESSOR is not None:
+        return _QWEN_VL_MODEL, _QWEN_VL_PROCESSOR
+
+    with _QWEN_VL_LOCK:
+        if _QWEN_VL_MODEL is not None and _QWEN_VL_PROCESSOR is not None:
+            return _QWEN_VL_MODEL, _QWEN_VL_PROCESSOR
+
+        if AutoProcessor is None or BitsAndBytesConfig is None:
+            raise RuntimeError("transformers vision imports unavailable")
+
+        if not torch.cuda.is_available():
+            raise RuntimeError("CUDA is required for Qwen VL 4-bit inference")
+
+        try:
+            from transformers import Qwen2_5_VLForConditionalGeneration as _ModelClass
+        except Exception:
+            try:
+                from transformers import AutoModelForVision2Seq as _ModelClass
+            except Exception as e:
+                raise RuntimeError(f"No compatible Qwen VL model class in transformers: {e}")
+
+        quant_cfg = BitsAndBytesConfig(
+            load_in_4bit=True,
+            bnb_4bit_compute_dtype=torch.float16,
+            bnb_4bit_quant_type="nf4",
+            bnb_4bit_use_double_quant=True,
+        )
+
+        processor = AutoProcessor.from_pretrained(QWEN_VL_MODEL_PATH, trust_remote_code=True)
+        model = _ModelClass.from_pretrained(
+            QWEN_VL_MODEL_PATH,
+            trust_remote_code=True,
+            quantization_config=quant_cfg,
+            device_map="auto",
+        )
+
+        _QWEN_VL_MODEL = model
+        _QWEN_VL_PROCESSOR = processor
+        _QWEN_VL_MODEL_CLASS = _ModelClass
+        return _QWEN_VL_MODEL, _QWEN_VL_PROCESSOR
+
+
+def _assist_with_qwen_vl(meta: dict, image_path: str, user_prompt: str, available_controls: List[str]) -> dict:
+    model, processor = _get_qwen_vl()
+    image = Image.open(image_path).convert("RGB")
+
+    system_text = (
+        "You are an assistant for image generation. "
+        "The user writes their own main creative prompt. "
+        "Do not rewrite the user's prompt. "
+        "Only suggest: "
+        "1) a concise negative prompt adapted to the selected image/item, "
+        "2) the best recommended control among the available controls, "
+        "3) a short reason. "
+        "Return strict JSON with keys: negative_prompt, recommended_control, reason."
+    )
+
+    user_text = (
+        f"User prompt: {user_prompt}\\n"
+        f"Available controls: {available_controls}\\n"
+        f"Metadata: {json.dumps(meta, ensure_ascii=False)}\\n"
+        "Return strict JSON only."
+    )
+
+    messages = [
+        {"role": "system", "content": [{"type": "text", "text": system_text}]},
+        {
+            "role": "user",
+            "content": [
+                {"type": "image", "image": image},
+                {"type": "text", "text": user_text},
+            ],
+        },
+    ]
+
+    text = processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+    inputs = processor(text=[text], images=[image], return_tensors="pt")
+    inputs = {k: v.to(model.device) if hasattr(v, "to") else v for k, v in inputs.items()}
+
+    with torch.inference_mode():
+        output_ids = model.generate(**inputs, max_new_tokens=220, do_sample=False)
+
+    generated = processor.batch_decode(output_ids, skip_special_tokens=True)[0].strip()
+    start = generated.find("{")
+    end = generated.rfind("}")
+    if start == -1 or end == -1 or end <= start:
+        raise ValueError(f"Model did not return JSON: {generated[:500]}")
+
+    parsed = json.loads(generated[start:end+1])
+
+    rec = parsed.get("recommended_control")
+    if rec not in available_controls:
+        rec = _rules_based_recommended_control(meta, available_controls)
+
+    return {
+        "negative_prompt": str(parsed.get("negative_prompt", "")).strip(),
+        "recommended_control": rec,
+        "reason": str(parsed.get("reason", "")).strip(),
+    }
+
+
+def run_generation_from_control(
+    item_id: str,
+    control_type: str,
+    prompt: str = "",
+    negative_prompt: str = "",
+    width: int = 512,
+    height: int = 768,
+    steps: int = 28,
+    guidance_scale: float = 7.5,
+    seed: int = 1234,
+    control_strength: float = 1.0,
+    use_rag_context: bool = True,
+):
+    meta = load_meta(item_id)
+    if not meta:
+        raise HTTPException(status_code=404, detail=f"item not found: {item_id}")
+
+    control_path = _get_control_path_from_meta(meta, control_type)
+    control_image = Image.open(control_path).convert("RGB").resize((width, height))
+
+    final_prompt = build_prompt_from_meta(meta, user_prompt=prompt, use_rag_context=use_rag_context)
+    pipe = _get_controlnet_pipe(control_type)
+
+    generator = torch.Generator(device="cuda").manual_seed(seed)
+
+    result = pipe(
+        prompt=final_prompt or prompt,
+        negative_prompt=negative_prompt,
+        image=control_image,
+        width=width,
+        height=height,
+        num_inference_steps=steps,
+        guidance_scale=guidance_scale,
+        controlnet_conditioning_scale=control_strength,
+        generator=generator,
+    )
+
+    image = result.images[0]
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    filename = f"genctrl_{control_type}_{ts}_seed{seed}.png"
+    out_path = GENERATED_DIR / filename
+    image.save(out_path)
+
+    gen_meta = {
+        "type": "generated_image",
+        "source": "generate-from-control",
+        "item_id": item_id,
+        "control_type": control_type,
+        "control_path": str(control_path),
+        "created_at": datetime.now().isoformat(),
+        "filename": filename,
+        "path": str(out_path),
+        "url": f"/generated/{filename}",
+        "seed": seed,
+        "width": width,
+        "height": height,
+        "steps": steps,
+        "guidance_scale": guidance_scale,
+        "control_strength": control_strength,
+        "prompt_user": prompt,
+        "prompt_final": final_prompt or prompt,
+        "negative_prompt": negative_prompt,
+        "use_rag_context": use_rag_context,
+    }
+    save_generated_meta(filename, gen_meta)
+
+    return {
+        "ok": True,
+        "filename": filename,
+        "path": str(out_path),
+        "url": f"/generated/{filename}",
+        "seed": seed,
+        "width": width,
+        "height": height,
+        "steps": steps,
+        "guidance_scale": guidance_scale,
+        "control_strength": control_strength,
+        "control_type": control_type,
+        "control_path": str(control_path),
+        "item_id": item_id,
+        "prompt": final_prompt or prompt,
+        "negative_prompt": negative_prompt,
+    }
+
+
+class ControlNetUnloadRequest(BaseModel):
+    control_type: str
+
+
+
+
+def _unload_controlnet_pipe(control_type: str) -> dict:
+    pipe = _controlnet_pipes.pop(control_type, None)
+    if pipe is None:
+        return {"ok": True, "control_type": control_type, "was_loaded": False}
+
+    try:
+        pipe.to("cpu")
+    except Exception:
+        pass
+
+    try:
+        del pipe
+    except Exception:
+        pass
+
+    gc.collect()
+
+    if torch.cuda.is_available():
+        try:
+            torch.cuda.empty_cache()
+        except Exception:
+            pass
+        try:
+            torch.cuda.ipc_collect()
+        except Exception:
+            pass
+
+    return {"ok": True, "control_type": control_type, "was_loaded": True}
+
+
+def _unload_all_controlnet_pipes() -> dict:
+    loaded = list(_controlnet_pipes.keys())
+    for control_type in loaded:
+        _unload_controlnet_pipe(control_type)
+    return {"ok": True, "unloaded": loaded}
+
+
+def _controlnet_status_payload() -> dict:
+    cuda_available = torch.cuda.is_available()
+    gpu_memory = {}
+
+    if cuda_available:
+        try:
+            gpu_memory = {
+                "allocated_mb": round(torch.cuda.memory_allocated() / 1024 / 1024, 2),
+                "reserved_mb": round(torch.cuda.memory_reserved() / 1024 / 1024, 2),
+            }
+        except Exception:
+            gpu_memory = {}
+
+    return {
+        "ok": True,
+        "loaded_controlnets": list(_controlnet_pipes.keys()),
+        "available_controlnets": list(CONTROLNET_MODEL_IDS.keys()),
+        "cuda_available": cuda_available,
+        "gpu_memory": gpu_memory,
+    }
+
+
+@app.get("/controlnet/status")
+def controlnet_status():
+    try:
+        return _controlnet_status_payload()
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Status failed: {type(e).__name__}: {e}")
+
+
+@app.post("/controlnet/unload")
+def unload_controlnet(req: ControlNetUnloadRequest):
+    try:
+        if req.control_type not in CONTROLNET_MODEL_IDS:
+            raise HTTPException(status_code=400, detail="Unknown control_type")
+        return _unload_controlnet_pipe(req.control_type)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Unload failed: {type(e).__name__}: {e}")
+
+
+@app.post("/controlnet/unload-all")
+def unload_all_controlnets():
+    try:
+        return _unload_all_controlnet_pipes()
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Unload all failed: {type(e).__name__}: {e}")
+
+
+
+@app.post("/generation-assist", response_model=GenerationAssistResponse)
+def generation_assist_endpoint(payload: GenerationAssistRequest):
+    meta = load_meta(payload.item_id)
+    if not meta:
+        raise HTTPException(status_code=404, detail=f"item not found: {payload.item_id}")
+
+    available_controls = _available_controls_from_meta(meta)
+    recommended_control = _rules_based_recommended_control(meta, available_controls)
+    negative_prompt = _rules_based_negative_prompt(meta)
+    reason = _rules_based_reason(meta, recommended_control)
+    source = "rules"
+
+    # Qwen-VL temporarily disabled: stable rules-only mode
+
+    return GenerationAssistResponse(
+        ok=True,
+        item_id=payload.item_id,
+        available_controls=available_controls,
+        recommended_control=recommended_control,
+        negative_prompt=negative_prompt,
+        reason=reason,
+        source=source,
+    )
+
+
+@app.post("/generate-from-control")
+def generate_from_control_endpoint(payload: GenerateFromControlRequest):
+    try:
+        if payload.width % 8 != 0 or payload.height % 8 != 0:
+            raise HTTPException(status_code=400, detail="width and height must be multiples of 8")
+        if payload.width < 256 or payload.height < 256:
+            raise HTTPException(status_code=400, detail="width and height must be >= 256")
+        if payload.steps < 1 or payload.steps > 100:
+            raise HTTPException(status_code=400, detail="steps must be between 1 and 100")
+        if payload.guidance_scale < 1.0 or payload.guidance_scale > 20.0:
+            raise HTTPException(status_code=400, detail="guidance_scale must be between 1.0 and 20.0")
+        if payload.control_strength < 0.0 or payload.control_strength > 2.0:
+            raise HTTPException(status_code=400, detail="control_strength must be between 0.0 and 2.0")
+
+        return run_generation_from_control(
+            item_id=payload.item_id,
+            control_type=payload.control_type,
+            prompt=payload.prompt,
+            negative_prompt=payload.negative_prompt,
+            width=payload.width,
+            height=payload.height,
+            steps=payload.steps,
+            guidance_scale=payload.guidance_scale,
+            seed=payload.seed,
+            control_strength=payload.control_strength,
+            use_rag_context=payload.use_rag_context,
+        )
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+# ===== end ControlNet generation patch =====

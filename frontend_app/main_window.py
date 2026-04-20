@@ -21,6 +21,8 @@ from PyQt6.QtWidgets import (
     QHBoxLayout,
     QGridLayout,
     QGroupBox,
+    QSpinBox,
+    QDoubleSpinBox,
 )
 
 from frontend_app.api import ApiClient
@@ -36,9 +38,455 @@ from frontend_app.workers import Worker
 
 
 class MainWindow(QMainWindow):
+
+
+    def _set_brique2_output(self, payload):
+        if hasattr(self, "brique2_output") and self.brique2_output is not None:
+            try:
+                self.brique2_output.setPlainText(json.dumps(payload, indent=2, ensure_ascii=False))
+            except Exception:
+                self.brique2_output.setPlainText(str(payload))
+
+    def _build_brique2_group(self):
+        self.brique2_group = QGroupBox("Brique 2 - Génération / RAG / ControlNet")
+        lay = QVBoxLayout(self.brique2_group)
+
+        row1 = QHBoxLayout()
+        self.gen_prompt = QLineEdit()
+        self.gen_prompt.setPlaceholderText("Prompt")
+        self.gen_negative = QLineEdit()
+        self.gen_negative.setPlaceholderText("Negative prompt")
+        row1.addWidget(self.gen_prompt)
+        row1.addWidget(self.gen_negative)
+        lay.addLayout(row1)
+
+        row2 = QHBoxLayout()
+        self.gen_item_id = QLineEdit()
+        self.gen_item_id.setPlaceholderText("Item ID")
+        self.gen_control_path = QLineEdit()
+        self.gen_control_path.setPlaceholderText("Control image path (unused in current API)")
+        self.gen_control_path.setEnabled(False)
+        self.gen_control_type = QComboBox()
+        self.gen_control_type.addItems(["pose", "canny", "depth"])
+        row2.addWidget(self.gen_item_id)
+        row2.addWidget(self.gen_control_path)
+        row2.addWidget(self.gen_control_type)
+        lay.addLayout(row2)
+
+        row3 = QHBoxLayout()
+        self.gen_width = QSpinBox()
+        self.gen_width.setRange(256, 2048)
+        self.gen_width.setValue(1024)
+        self.gen_width.setPrefix("W: ")
+        self.gen_height = QSpinBox()
+        self.gen_height.setRange(256, 2048)
+        self.gen_height.setValue(1024)
+        self.gen_height.setPrefix("H: ")
+        self.gen_steps = QSpinBox()
+        self.gen_steps.setRange(1, 150)
+        self.gen_steps.setValue(30)
+        self.gen_steps.setPrefix("Steps: ")
+        self.gen_guidance = QDoubleSpinBox()
+        self.gen_guidance.setRange(1.0, 30.0)
+        self.gen_guidance.setSingleStep(0.5)
+        self.gen_guidance.setValue(7.5)
+        self.gen_guidance.setPrefix("CFG: ")
+        self.gen_strength = QDoubleSpinBox()
+        self.gen_strength.setRange(0.0, 1.0)
+        self.gen_strength.setSingleStep(0.05)
+        self.gen_strength.setValue(0.8)
+        self.gen_strength.setPrefix("Strength: ")
+        self.gen_control_scale = QDoubleSpinBox()
+        self.gen_control_scale.setRange(0.0, 2.0)
+        self.gen_control_scale.setSingleStep(0.1)
+        self.gen_control_scale.setValue(1.0)
+        self.gen_control_scale.setPrefix("Control: ")
+        row3.addWidget(self.gen_width)
+        row3.addWidget(self.gen_height)
+        row3.addWidget(self.gen_steps)
+        row3.addWidget(self.gen_guidance)
+        row3.addWidget(self.gen_strength)
+        row3.addWidget(self.gen_control_scale)
+        lay.addLayout(row3)
+
+        row_assist = QHBoxLayout()
+        self.btn_gen_assist = QPushButton("Assist")
+        self.gen_reason = QLineEdit()
+        self.gen_reason.setPlaceholderText("Recommendation reason")
+        self.gen_reason.setReadOnly(True)
+        row_assist.addWidget(self.btn_gen_assist)
+        row_assist.addWidget(self.gen_reason)
+        lay.addLayout(row_assist)
+
+        row4 = QHBoxLayout()
+        self.gen_seed = QLineEdit()
+        self.gen_seed.setPlaceholderText("Seed (optionnel)")
+        self.btn_generate = QPushButton("Generate")
+        self.btn_prepare_animation = QPushButton("Prepare For Animation")
+        self.btn_generate_from_item = QPushButton("Generate From Item")
+        self.btn_generate_from_control = QPushButton("Generate From Control")
+        row4.addWidget(self.gen_seed)
+        row4.addWidget(self.btn_generate)
+        row4.addWidget(self.btn_prepare_animation)
+        row4.addWidget(self.btn_generate_from_item)
+        row4.addWidget(self.btn_generate_from_control)
+        lay.addLayout(row4)
+
+        row5 = QHBoxLayout()
+        self.btn_generated_list = QPushButton("Generated List")
+        self.btn_cn_status2 = QPushButton("ControlNet Status")
+        self.btn_cn_unload_all2 = QPushButton("Unload All ControlNets")
+        row5.addWidget(self.btn_generated_list)
+        row5.addWidget(self.btn_cn_status2)
+        row5.addWidget(self.btn_cn_unload_all2)
+        lay.addLayout(row5)
+
+        self.brique2_output = QPlainTextEdit()
+        self.brique2_output.setReadOnly(True)
+        self.brique2_output.setPlainText("Brique 2 ready")
+        lay.addWidget(self.brique2_output)
+
+        # small usage hint for control generation
+        hint = QLabel("Example control path: data/processed/<kind>/<item_id>.png — find IDs in data/metadata/*.json or use Refresh")
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color:#9aa0a6; font-size:11px;")
+        lay.addWidget(hint)
+
+        self.btn_generate.clicked.connect(self.on_generate_image)
+        self.btn_prepare_animation.clicked.connect(self.on_prepare_for_animation)
+        self.btn_generate_from_item.clicked.connect(self.on_generate_from_item)
+        self.btn_generate_from_control.clicked.connect(self.on_generate_from_control)
+        self.btn_generated_list.clicked.connect(self.on_generated_list)
+        self.btn_cn_status2.clicked.connect(self.on_controlnet_status)
+        self.btn_cn_unload_all2.clicked.connect(self.on_unload_all_controlnets)
+        self.btn_gen_assist.clicked.connect(self.on_generation_assist)
+
+    def on_generate_image(self):
+        try:
+            prompt = self.gen_prompt.text().strip()
+            if not prompt:
+                raise ValueError("Prompt is required.")
+
+            negative_prompt = self.gen_negative.text().strip() if hasattr(self, "gen_negative") else ""
+            width = self.gen_width.value() if hasattr(self, "gen_width") else 512
+            height = self.gen_height.value() if hasattr(self, "gen_height") else 768
+            steps = self.gen_steps.value()
+            guidance_scale = self.gen_guidance.value()
+
+            seed_raw = self.gen_seed.text().strip() if hasattr(self, "gen_seed") else ""
+            seed = int(seed_raw) if seed_raw else 1234
+
+            data, _ = self.api.generate_and_prepare(
+                prompt=prompt,
+                negative_prompt=negative_prompt,
+                width=width,
+                height=height,
+                steps=steps,
+                guidance_scale=guidance_scale,
+                seed=seed,
+                title=prompt[:80],
+                tags="generated,animation",
+                auto_generate_controls=True,
+            )
+
+            self._set_brique2_output(data)
+
+            item = data.get("item") or {}
+            item_id = data.get("item_id") or item.get("id")
+            if not item_id:
+                raise ValueError(f"No item_id returned by generate-and-prepare: {data}")
+
+            self.gen_item_id.setText(str(item_id))
+
+            self.last_generated_filename = None
+            self.last_generated_payload = None
+            self.selected_generated_filename = None
+            self.selected_generated_local_path = None
+
+            try:
+                self.refresh_items()
+            except Exception:
+                pass
+
+            try:
+                item_data, _ = self.api.item(item_id)
+                self.current_item = item_data
+                self.select_item(item_data)
+            except Exception:
+                try:
+                    self.current_item = item
+                    self.select_item(item)
+                except Exception:
+                    pass
+
+            QMessageBox.information(
+                self,
+                "Generate",
+                f"Image generated, saved to RAG, and controls created.\nItem ID: {item_id}"
+            )
+
+        except Exception as e:
+            self._set_brique2_output({"error": str(e)})
+            QMessageBox.warning(self, "Generate", str(e))
+
+    def _resolve_generated_file_path(self, filename):
+        candidates = []
+
+        if not filename:
+            return None
+
+        candidates.append(filename)
+
+        project_root = Path("/home/belikan/visual_rag")
+        candidates.append(str(project_root / filename))
+        candidates.append(str(project_root / "generated" / filename))
+        candidates.append(str(project_root / "outputs" / filename))
+        candidates.append(str(project_root / "data" / "generated" / filename))
+        candidates.append(str(project_root / "backend" / "generated" / filename))
+        candidates.append(str(project_root / "backend_app" / "generated" / filename))
+        candidates.append(str(project_root / "storage" / "generated" / filename))
+
+        for c in candidates:
+            try:
+                if c and Path(c).exists():
+                    return str(Path(c).resolve())
+            except Exception:
+                pass
+        return None
+
+    def on_prepare_for_animation(self):
+        try:
+            filename = (
+                getattr(self, "selected_generated_filename", None)
+                or getattr(self, "last_generated_filename", None)
+            )
+            if not filename:
+                raise ValueError("No generated image available. Please generate an image first.")
+
+            file_path = (
+                getattr(self, "selected_generated_local_path", None)
+                or self._resolve_generated_file_path(filename)
+                or self._download_generated_image(filename)
+            )
+            if not file_path:
+                raise ValueError(f"Generated file not found on disk: {filename}")
+
+            title = self.gen_prompt.text().strip() or Path(filename).stem
+            upload_data, _ = self.api.upload_file(file_path, title=title, tags="generated,animation")
+
+            item_id = (
+                upload_data.get("id")
+                or upload_data.get("item_id")
+                or (upload_data.get("item") or {}).get("id")
+            )
+            if not item_id:
+                raise ValueError(f"Upload succeeded but no item_id was returned: {upload_data}")
+
+            self.gen_item_id.setText(str(item_id))
+
+            controls_data, _ = self.api.generate_controls(item_id)
+
+            result = {
+                "status": "prepared_for_animation",
+                "filename": filename,
+                "file_path": file_path,
+                "upload": upload_data,
+                "controls": controls_data,
+                "item_id": item_id,
+            }
+            self._set_brique2_output(result)
+
+            QMessageBox.information(
+                self,
+                "Prepare For Animation",
+                f"Image prepared successfully.\nItem ID: {item_id}"
+            )
+
+        except Exception as e:
+            self._set_brique2_output({"error": str(e)})
+            QMessageBox.warning(self, "Prepare For Animation", str(e))
+
+    def on_generate_from_item(self):
+        try:
+            data, _ = self.api.generate_from_item(
+                item_id=self.gen_item_id.text().strip(),
+                prompt=self.gen_prompt.text().strip(),
+                negative_prompt=self.gen_negative.text().strip(),
+                width=self.gen_width.value(),
+                height=self.gen_height.value(),
+                num_inference_steps=self.gen_steps.value(),
+                guidance_scale=self.gen_guidance.value(),
+                seed=self.gen_seed.text().strip() or None,
+                strength=self.gen_strength.value(),
+            )
+            self._set_brique2_output(data)
+            try:
+                filename = data.get("filename")
+                if filename:
+                    self._add_generated_to_gallery(filename, data)
+            except Exception:
+                pass
+        except Exception as e:
+            self._set_brique2_output({"error": str(e)})
+            QMessageBox.warning(self, "Generate From Item", str(e))
+
+    def on_generate_from_control(self):
+        try:
+            item_id = self.gen_item_id.text().strip()
+            prompt = self.gen_prompt.text().strip()
+            control_type = self.gen_control_type.currentText().strip()
+            if not item_id:
+                raise ValueError("Item ID is required for generate-from-control")
+            if not prompt:
+                raise ValueError("Prompt is required")
+            if not control_type:
+                raise ValueError("Control type is required")
+
+            data, _ = self.api.generate_from_control(
+                item_id=item_id,
+                prompt=prompt,
+                control_type=control_type,
+                negative_prompt=self.gen_negative.text().strip(),
+                width=self.gen_width.value(),
+                height=self.gen_height.value(),
+                steps=self.gen_steps.value(),
+                guidance_scale=self.gen_guidance.value(),
+            )
+            self._set_brique2_output(data)
+            try:
+                filename = data.get("filename")
+                if filename:
+                    self._add_generated_to_gallery(filename, data)
+            except Exception:
+                pass
+        except Exception as e:
+            self._set_brique2_output({"error": str(e)})
+            QMessageBox.warning(self, "Generate From Control", str(e))
+
+    def on_generation_assist(self):
+        try:
+            item_id = self.gen_item_id.text().strip()
+            prompt = self.gen_prompt.text().strip()
+
+            if not item_id:
+                raise ValueError("Item ID is required")
+            data, _ = self.api.generation_assist(item_id=item_id, user_prompt=prompt)
+
+            self._set_brique2_output(data)
+
+            available = data.get("available_controls") or []
+            recommended = data.get("recommended_control") or ""
+            negative = data.get("negative_prompt") or ""
+            reason = data.get("reason") or ""
+
+            self.gen_control_type.clear()
+            for name in available:
+                self.gen_control_type.addItem(name)
+
+            if not available:
+                self.gen_control_type.addItems(["pose", "canny", "depth"])
+
+            if recommended:
+                idx = self.gen_control_type.findText(recommended)
+                if idx >= 0:
+                    self.gen_control_type.setCurrentIndex(idx)
+
+            if negative:
+                self.gen_negative.setText(negative)
+
+            if hasattr(self, "gen_reason"):
+                self.gen_reason.setText(reason)
+
+        except Exception as e:
+            self._set_brique2_output({"error": str(e)})
+            QMessageBox.warning(self, "Generation Assist", str(e))
+
+    def on_generated_list(self):
+        try:
+            data, _ = self.api.generated_list()
+            self._set_brique2_output(data)
+        except Exception as e:
+            self._set_brique2_output({"error": str(e)})
+            QMessageBox.warning(self, "Generated List", str(e))
+
+
+
+    def _build_controlnet_group(self):
+        self.controlnet_group = QGroupBox("ControlNet / GPU")
+        self.controlnet_layout = QVBoxLayout(self.controlnet_group)
+
+        self.controlnet_buttons_layout = QHBoxLayout()
+        self.btn_cn_status = QPushButton("Status")
+        self.btn_cn_unload_all = QPushButton("Unload All")
+        self.btn_cn_unload_pose = QPushButton("Unload Pose")
+        self.btn_cn_unload_canny = QPushButton("Unload Canny")
+        self.btn_cn_unload_depth = QPushButton("Unload Depth")
+
+        self.controlnet_buttons_layout.addWidget(self.btn_cn_status)
+        self.controlnet_buttons_layout.addWidget(self.btn_cn_unload_all)
+        self.controlnet_buttons_layout.addWidget(self.btn_cn_unload_pose)
+        self.controlnet_buttons_layout.addWidget(self.btn_cn_unload_canny)
+        self.controlnet_buttons_layout.addWidget(self.btn_cn_unload_depth)
+
+        self.controlnet_output = QPlainTextEdit()
+        self.controlnet_output.setReadOnly(True)
+        self.controlnet_output.setPlainText("No ControlNet status yet")
+
+        self.controlnet_layout.addLayout(self.controlnet_buttons_layout)
+        self.controlnet_layout.addWidget(self.controlnet_output)
+
+        self.btn_cn_status.clicked.connect(self.on_controlnet_status)
+        self.btn_cn_unload_all.clicked.connect(self.on_unload_all_controlnets)
+        self.btn_cn_unload_pose.clicked.connect(lambda: self.on_unload_controlnet("pose"))
+        self.btn_cn_unload_canny.clicked.connect(lambda: self.on_unload_controlnet("canny"))
+        self.btn_cn_unload_depth.clicked.connect(lambda: self.on_unload_controlnet("depth"))
+
+    def _set_controlnet_output(self, payload):
+        if hasattr(self, "controlnet_output") and self.controlnet_output is not None:
+            try:
+                self.controlnet_output.setPlainText(json.dumps(payload, indent=2, ensure_ascii=False))
+            except Exception:
+                self.controlnet_output.setPlainText(str(payload))
+
+    def on_controlnet_status(self):
+        try:
+            data, _ = self.api.controlnet_status()
+            self._set_controlnet_output(data)
+        except Exception as e:
+            self._set_controlnet_output({"error": str(e)})
+            QMessageBox.warning(self, "ControlNet Status", str(e))
+
+    def on_unload_controlnet(self, control_type):
+        try:
+            data, _ = self.api.unload_controlnet(control_type)
+            self._set_controlnet_output(data)
+            try:
+                status, _ = self.api.controlnet_status()
+                self._set_controlnet_output(status)
+            except Exception:
+                pass
+        except Exception as e:
+            self._set_controlnet_output({"error": str(e)})
+            QMessageBox.warning(self, f"Unload {control_type}", str(e))
+
+    def on_unload_all_controlnets(self):
+        try:
+            data, _ = self.api.unload_all_controlnets()
+            self._set_controlnet_output(data)
+            try:
+                status, _ = self.api.controlnet_status()
+                self._set_controlnet_output(status)
+            except Exception:
+                pass
+        except Exception as e:
+            self._set_controlnet_output({"error": str(e)})
+            QMessageBox.warning(self, "Unload All ControlNets", str(e))
+
     def __init__(self):
         super().__init__()
         self.api = ApiClient()
+
+        self._build_controlnet_group()
         self.current_item = None
         self.workers = []
         self.setWindowTitle("Visual RAG Frontend")
@@ -49,6 +497,54 @@ class MainWindow(QMainWindow):
         self.bind_actions()
         self.load_initial_data()
 
+
+
+
+        try:
+            main_layout.addWidget(self.controlnet_group)
+        except Exception:
+            pass
+
+        try:
+            right_layout.addWidget(self.controlnet_group)
+        except Exception:
+            pass
+
+        try:
+            left_layout.addWidget(self.controlnet_group)
+        except Exception:
+            pass
+
+        try:
+            central_layout.addWidget(self.controlnet_group)
+        except Exception:
+            pass
+
+        try:
+            layout.addWidget(self.controlnet_group)
+        except Exception:
+            pass
+
+        try:
+            main_layout.addWidget(self.brique2_group)
+        except Exception:
+            pass
+        try:
+            right_layout.addWidget(self.brique2_group)
+        except Exception:
+            pass
+        try:
+            left_layout.addWidget(self.brique2_group)
+        except Exception:
+            pass
+        try:
+            central_layout.addWidget(self.brique2_group)
+        except Exception:
+            pass
+        try:
+            layout.addWidget(self.brique2_group)
+        except Exception:
+            pass
 
     def apply_theme(self):
         self.setStyleSheet("""
@@ -305,6 +801,10 @@ class MainWindow(QMainWindow):
         b.addWidget(self.detail_text, 1)
 
         layout.addWidget(box)
+
+        self._build_brique2_group()
+        layout.addWidget(self.brique2_group)
+
         return panel
 
 
@@ -426,6 +926,84 @@ class MainWindow(QMainWindow):
         self.start_worker(self.api.health, self.on_health_loaded)
         self.refresh_items()
 
+
+    def _download_generated_image(self, filename: str):
+        try:
+            tmpdir = Path.home() / ".visual_rag_tmp"
+            tmpdir.mkdir(parents=True, exist_ok=True)
+            url = self.api.generated_image_url(filename)
+            r = requests.get(url, timeout=120)
+            r.raise_for_status()
+            out_path = tmpdir / filename
+            out_path.write_bytes(r.content)
+            return str(out_path)
+        except Exception:
+            return None
+
+    def _add_generated_to_gallery(self, filename: str, meta: dict):
+        # download generated image to a local temp file and add a card to the gallery
+        try:
+            local_path = self._download_generated_image(filename)
+            item = {
+                "id": filename,
+                "filename": filename,
+                "title": meta.get("prompt", filename),
+                "thumbnail_path": local_path or "",
+                "_generated": True,
+                "_meta": meta,
+            }
+
+            # IMPORTANT:
+            # generated images are NOT dataset items and must not call self.select_item
+            card = ItemCard(item, self.select_generated_image)
+
+            cols = 3
+            count = 0
+            for i in range(self.gallery_layout.count()):
+                if self.gallery_layout.itemAt(i).widget():
+                    count += 1
+            row = count // cols
+            col = count % cols
+            self.gallery_layout.addWidget(card, row, col)
+
+            if local_path:
+                pix = QPixmap(local_path)
+                if not pix.isNull():
+                    self.set_main_pixmap(pix)
+
+            self.selected_generated_filename = filename
+            self.selected_generated_payload = meta
+            self.selected_generated_local_path = local_path
+
+        except Exception as e:
+            self.log(f"[WARN] add generated to gallery failed: {e}")
+
+    def select_generated_image(self, item):
+        try:
+            filename = item.get("filename") or item.get("id")
+            if not filename:
+                return
+
+            self.selected_generated_filename = filename
+            self.selected_generated_payload = item.get("_meta", {}) or {}
+            local_path = item.get("thumbnail_path") or self._download_generated_image(filename)
+            self.selected_generated_local_path = local_path
+
+            if local_path and Path(local_path).exists():
+                pix = QPixmap(local_path)
+                if not pix.isNull():
+                    self.set_main_pixmap(pix)
+
+            title = item.get("title") or filename
+            self._set_brique2_output({
+                "status": "generated_image_selected",
+                "filename": filename,
+                "title": title,
+                "local_path": local_path,
+            })
+        except Exception as e:
+            self.log(f"[WARN] select_generated_image failed: {e}")
+
     def on_tags_loaded(self, payload):
         data, url = payload
         self.log(f"GET {url}")
@@ -525,12 +1103,37 @@ class MainWindow(QMainWindow):
         item_id = item.get("id")
         if not item_id:
             return
+
+        try:
+            if hasattr(self, "gen_item_id") and self.gen_item_id is not None:
+                self.gen_item_id.setText(str(item_id))
+        except Exception:
+            pass
+
+        try:
+            if hasattr(self, "gen_prompt") and self.gen_prompt is not None:
+                current_prompt = self.gen_prompt.text().strip()
+                if not current_prompt:
+                    title = item.get("title") or ""
+                    if title:
+                        self.gen_prompt.setText(str(title))
+        except Exception:
+            pass
+
         self.start_worker(self.api.item, self.on_item_loaded, item_id)
 
     def on_item_loaded(self, payload):
         data, url = payload
         self.log(f"GET {url}")
         self.current_item = data
+
+        try:
+            item_id = data.get("id")
+            if item_id and hasattr(self, "gen_item_id") and self.gen_item_id is not None:
+                self.gen_item_id.setText(str(item_id))
+        except Exception:
+            pass
+
         self.render_detail(data)
 
     def load_random_item(self):
